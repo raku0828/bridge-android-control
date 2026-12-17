@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
@@ -86,12 +86,21 @@ namespace BridgeSetup
             }
         }
 
+        private static void RemoveLegacyFiles(string destination)
+        {
+            foreach (string name in new string[] { "Bridge.cmd", "Bridge.ps1", "README.md" })
+            {
+                try { string path = Path.Combine(destination, name); if (File.Exists(path)) File.Delete(path); } catch { }
+            }
+        }
+
         internal static void InstallPackage(string destination, bool createDesktopShortcut)
         {
-            if (Directory.Exists(destination) && Directory.GetFileSystemEntries(destination).Length > 0 && !File.Exists(Path.Combine(destination, "Bridge.cmd")))
+            if (Directory.Exists(destination) && Directory.GetFileSystemEntries(destination).Length > 0 && !File.Exists(Path.Combine(destination, "Bridge.cmd")) && !File.Exists(Path.Combine(destination, "Bridge.exe")))
                 throw new IOException("選択したフォルダーには別のファイルがあります。空のフォルダーを選ぶか、Bridgeのインストール先を指定してください。");
             Directory.CreateDirectory(destination);
             ExtractPayload(destination);
+            RemoveLegacyFiles(destination);
             string setupTarget = Path.Combine(destination, "BridgeSetup.exe");
             string currentExe = Path.GetFullPath(Application.ExecutablePath);
             if (!String.Equals(currentExe, Path.GetFullPath(setupTarget), StringComparison.OrdinalIgnoreCase))
@@ -114,7 +123,7 @@ namespace BridgeSetup
             {
                 shortcut = shellType.InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, shell, new object[] { shortcutPath });
                 Type type = shortcut.GetType();
-                type.InvokeMember("TargetPath", BindingFlags.SetProperty, null, shortcut, new object[] { Path.Combine(installDirectory, "Bridge.cmd") });
+                type.InvokeMember("TargetPath", BindingFlags.SetProperty, null, shortcut, new object[] { Path.Combine(installDirectory, "Bridge.exe") });
                 type.InvokeMember("WorkingDirectory", BindingFlags.SetProperty, null, shortcut, new object[] { installDirectory });
                 type.InvokeMember("Description", BindingFlags.SetProperty, null, shortcut, new object[] { "Androidの画面表示・操作" });
                 type.InvokeMember("IconLocation", BindingFlags.SetProperty, null, shortcut, new object[] { Path.Combine(installDirectory, "Bridge.ico") + ",0" });
@@ -158,13 +167,14 @@ namespace BridgeSetup
                 string registered = RegisteredInstallDirectory();
                 if (String.IsNullOrWhiteSpace(registered) || !String.Equals(Path.GetFullPath(registered), Path.GetFullPath(destination), StringComparison.OrdinalIgnoreCase))
                     throw new InvalidOperationException("Bridgeのインストール先を確認できません。Windowsインストーラーからインストールした環境で更新してください。");
-                if (!File.Exists(Path.Combine(destination, "Bridge.cmd"))) throw new DirectoryNotFoundException("Bridgeのインストール先が見つかりません。");
+                if (!File.Exists(Path.Combine(destination, "Bridge.exe")) && !File.Exists(Path.Combine(destination, "Bridge.cmd"))) throw new DirectoryNotFoundException("Bridgeのインストール先が見つかりません。");
                 using (Form progress = CreateProgressForm())
                 {
                     progress.Show();
                     Application.DoEvents();
                     if (waitPid > 0) WaitForProcessExit(waitPid, progress);
                     ExtractPayload(destination);
+                    RemoveLegacyFiles(destination);
                     string setupTarget = Path.Combine(destination, "BridgeSetup.exe");
                     if (!String.Equals(Path.GetFullPath(Application.ExecutablePath), Path.GetFullPath(setupTarget), StringComparison.OrdinalIgnoreCase))
                         File.Copy(Application.ExecutablePath, setupTarget, true);
@@ -225,7 +235,7 @@ namespace BridgeSetup
 
         internal static void StartBridge(string destination)
         {
-            Process.Start(new ProcessStartInfo(Path.Combine(destination, "Bridge.cmd")) { WorkingDirectory = destination, UseShellExecute = true });
+            Process.Start(new ProcessStartInfo(Path.Combine(destination, "Bridge.exe")) { WorkingDirectory = destination, UseShellExecute = true });
         }
 
         private static void Uninstall()
@@ -427,7 +437,7 @@ namespace BridgeSetup
                 MessageBox.Show(this, "インストール先のパスを確認してください。", "Bridge", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
-            if (File.Exists(Path.Combine(destination, "Bridge.cmd")) && MessageBox.Show(this, "既存のBridgeファイルを更新します。設定とログは保持されます。続けますか?", "Bridgeの更新", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
+            if ((File.Exists(Path.Combine(destination, "Bridge.cmd")) || File.Exists(Path.Combine(destination, "Bridge.exe"))) && MessageBox.Show(this, "既存のBridgeファイルを更新します。設定とログは保持されます。続けますか?", "Bridgeの更新", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
                 return;
             pathBox.Text = destination;
             pathBox.Enabled = false;
