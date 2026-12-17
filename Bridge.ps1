@@ -1,6 +1,6 @@
 ﻿param([switch]$OfflinePreview)
 
-$script:AppVersion = '1.0.0'
+$script:AppVersion = '0.1.0'
 $script:OfflinePreview = [bool]$OfflinePreview
 $ErrorActionPreference = 'Continue'
 try {
@@ -70,6 +70,9 @@ $script:Adb = Join-Path $script:ToolDir 'adb.exe'
 $script:Scrcpy = Join-Path $script:ToolDir 'scrcpy.exe'
 $script:Netstat = Join-Path $env:WINDIR 'System32\netstat.exe'
 $script:Busy = $false
+$script:CurrentStage = '起動処理'
+$script:FatalDialogActive = $false
+$script:DiagnosticEndpoint = 'https://bridge-diagnostic-intake.raku0828.workers.dev/api/report'
 $script:LastHadLink = $false
 $script:AutoReconnectArmed = $false
 $script:MissCount = 0
@@ -80,23 +83,40 @@ $script:OwnScrcpyEndpoint = ''
 $script:CurrentEndpoint = ''
 $script:LoadingSettings = $false
 $script:RecentTransferDestinations = @('/sdcard/Download')
-$script:HintOverlay = $null
-$script:HintTimer = $null
-$script:HintEndpoint = ''
-$script:HintProcessId = 0
-$script:HintDeadline = [datetime]::MinValue
-$script:HintShown = $false
+    $script:HintOverlay = $null
+    $script:HintTimer = $null
+    $script:HintEndpoint = ''
+    $script:HintProcessId = 0
+    $script:HintDeadline = [datetime]::MinValue
+    $script:HintShown = $false
 if ($script:OfflinePreview) {
     $script:LogDir = ''
     $script:LogFile = ''
     $script:RecentDevicePath = ''
     $script:SettingsPath = ''
+    $script:DataDir = ''
 }
 else {
-    $script:LogDir = Join-Path $env:LOCALAPPDATA 'Bridge'
+    $script:DataDir = Join-Path $env:LOCALAPPDATA 'Bridge'
+    $script:LogDir = $script:DataDir
     $script:LogFile = Join-Path $script:LogDir 'Bridge.log'
-    $script:RecentDevicePath = Join-Path $script:LogDir 'RecentDevice.json'
-    $script:SettingsPath = Join-Path $script:LogDir 'Settings.json'
+    $script:RecentDevicePath = Join-Path $script:DataDir 'RecentDevice.json'
+    $script:SettingsPath = Join-Path $script:DataDir 'Settings.json'
+    if (Test-Path -LiteralPath $script:SettingsPath -PathType Leaf) {
+        try {
+            $initialSettings = [IO.File]::ReadAllText($script:SettingsPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
+            if ($initialSettings.PSObject.Properties.Name -contains 'LogDirectory' -and [IO.Path]::IsPathRooted([string]$initialSettings.LogDirectory)) {
+                $initialLogDir = [IO.Path]::GetFullPath([string]$initialSettings.LogDirectory)
+                [void](New-Item -ItemType Directory -Path $initialLogDir -Force -ErrorAction Stop)
+                $script:LogDir = $initialLogDir
+                $script:LogFile = Join-Path $script:LogDir 'Bridge.log'
+            }
+        }
+        catch {
+            $script:LogDir = $script:DataDir
+            $script:LogFile = Join-Path $script:LogDir 'Bridge.log'
+        }
+    }
 }
 $script:RecentDevice = $null
 $script:SelectedDeviceName = ''
@@ -296,7 +316,10 @@ function Set-Indicator([System.Windows.Forms.Label]$Label, [string]$Text, [strin
 }
 
 function Write-Log([string]$Message) {
-    $line = '{0}  {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message
+    $safeMessage = [string]$Message
+    $safeMessage = [regex]::Replace($safeMessage, '(?i)(?<![0-9a-f:])(?:[0-9a-f]{0,4}:){2,7}(?:[0-9a-f]{0,4}|(?:\d{1,3}\.){3}\d{1,3})(?:%[a-z0-9_.-]+)?(?![0-9a-f:])', '[IPアドレス]')
+    $safeMessage = [regex]::Replace($safeMessage, '(?i)(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?(?![\d.])', '[IPアドレス]')
+    $line = '{0}  {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $safeMessage
     if (-not $script:OfflinePreview -and $script:LogFile) { try { Add-Content -LiteralPath $script:LogFile -Value $line -Encoding UTF8 -ErrorAction Stop } catch {} }
     if ($script:LogBox -and -not $script:LogBox.IsDisposed) {
         $script:LogBox.AppendText($line + [Environment]::NewLine)
@@ -361,6 +384,7 @@ function Save-BridgeSettings {
     $settings = [pscustomobject]@{
         ClipboardSync = [bool]$script:ClipboardSync.Checked
         RecentTransferDestinations = @($destinations.ToArray())
+        LogDirectory = [string]$script:LogDir
     }
     $temporaryPath = $script:SettingsPath + '.tmp'
     try {
@@ -381,6 +405,12 @@ function Load-BridgeSettings {
     $script:LoadingSettings = $true
     try {
         $stored = [IO.File]::ReadAllText($script:SettingsPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
+        if ($stored.PSObject.Properties.Name -contains 'LogDirectory' -and [IO.Path]::IsPathRooted([string]$stored.LogDirectory)) {
+            $storedLogDir = [IO.Path]::GetFullPath([string]$stored.LogDirectory)
+            [void](New-Item -ItemType Directory -Path $storedLogDir -Force -ErrorAction Stop)
+            $script:LogDir = $storedLogDir
+            $script:LogFile = Join-Path $script:LogDir 'Bridge.log'
+        }
         if ($stored.PSObject.Properties.Name -contains 'ClipboardSync' -and $null -ne $stored.ClipboardSync) {
             $script:ClipboardSync.Checked = [bool]$stored.ClipboardSync
         }
@@ -396,10 +426,39 @@ function Load-BridgeSettings {
         return $true
     }
     catch {
-        Write-Log ('設定を読み込めません: ' + ($_.Exception.Message -replace '[\r\n]+', ' '))
+        Write-Log '設定を読み込めません。既定の値で起動します。'
         return $false
     }
     finally { $script:LoadingSettings = $false }
+}
+
+function Change-BridgeLogDirectory {
+    if ($script:OfflinePreview) { return }
+    $dialog = New-Object System.Windows.Forms.FolderBrowserDialog
+    $dialog.Description = 'ログファイルの保存先を選択してください。'
+    $dialog.ShowNewFolderButton = $true
+    if (Test-Path -LiteralPath $script:LogDir -PathType Container) { $dialog.SelectedPath = $script:LogDir }
+    try {
+        if ($dialog.ShowDialog($form) -ne [System.Windows.Forms.DialogResult]::OK) { return }
+        $previousDirectory = $script:LogDir
+        $previousFile = $script:LogFile
+        $selectedDirectory = [IO.Path]::GetFullPath($dialog.SelectedPath)
+        [void](New-Item -ItemType Directory -Path $selectedDirectory -Force -ErrorAction Stop)
+        $script:LogDir = $selectedDirectory
+        $script:LogFile = Join-Path $selectedDirectory 'Bridge.log'
+        if (-not (Save-BridgeSettings)) {
+            $script:LogDir = $previousDirectory
+            $script:LogFile = $previousFile
+            [System.Windows.Forms.MessageBox]::Show('設定を保存できませんでした。ログ保存先は変更されていません。', 'Bridge', 'OK', 'Error') | Out-Null
+            return
+        }
+        Write-Log 'ログ保存先を変更しました。既存のログは移動していません。'
+        [System.Windows.Forms.MessageBox]::Show('ログ保存先を変更しました。既存のログは移動せず、以降のログを新しい場所に保存します。', 'Bridge', 'OK', 'Information') | Out-Null
+    }
+    catch {
+        [System.Windows.Forms.MessageBox]::Show('ログ保存先を変更できませんでした。別のフォルダーを選んでください。', 'Bridge', 'OK', 'Error') | Out-Null
+    }
+    finally { $dialog.Dispose() }
 }
 
 function Add-RecentTransferDestination([string]$Destination) {
@@ -1053,11 +1112,12 @@ function Invoke-ConnectionDiagnostics {
 function Show-WirelessPairingGuide {
     $adbCommand = '"' + $script:Adb + '" pair <Android表示のIP>:<ペア設定用ポート>'
     $text = @(
+        'Android 11以降で使える一般例です。メーカーやOSバージョンにより、画面名・配置は異なる場合があります。'
         'USBケーブルなしで、Wi-Fi経由で初回ペア設定できます。PCとAndroidを同じLANに接続してください。'
         ''
-        '1. Androidの「設定」→「デバイス情報」→「ビルド番号」を7回タップし、開発者向けオプションを有効にします。'
-        '2. 「システム」→「開発者向けオプション」→「ワイヤレスデバッグ」をONにします。'
-        '3. 「ペア設定コードによるデバイスのペア設定」を開き、表示されたIP・ペア設定用ポート・コードを確認します。'
+        '1. 「設定」→「デバイス情報」または「端末情報」→「ビルド番号」を7回タップし、開発者向けオプションを有効にします。'
+        '2. 「システム」または「追加設定」→「開発者向けオプション」→「ワイヤレスデバッグ」をONにします。'
+        '3. ワイヤレスデバッグ内の「ペア設定コードによるデバイスのペア設定」を開き、表示されたIP・ペア設定用ポート・コードを確認します。'
         '4. Windowsのコマンドプロンプトで次を実行します。'
         $adbCommand
         '5. 表示されたコードを入力します。ペア設定後はBridgeの「自動検出」または「接続」を使います。'
@@ -1339,8 +1399,14 @@ function Get-BridgeReleaseAssetUrl([object]$Asset) {
     return $uri.AbsoluteUri
 }
 
+function Set-BridgeVersionStatus([string]$Text) {
+    if ($script:VersionStatusLabel -and -not $script:VersionStatusLabel.IsDisposed) { $script:VersionStatusLabel.Text = $Text }
+}
+
 function Check-BridgeUpdates {
+    Set-BridgeVersionStatus '更新情報を確認しています...'
     if ($script:OfflinePreview) {
+        Set-BridgeVersionStatus 'オフラインプレビューでは確認できません。'
         [System.Windows.Forms.MessageBox]::Show('オフラインプレビューでは更新を確認できません。', 'Bridgeの更新', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null
         return
     }
@@ -1360,9 +1426,11 @@ function Check-BridgeUpdates {
         $statusCode = 0
         try { $statusCode = [int]$_.Exception.Response.StatusCode } catch {}
         if ($statusCode -eq 404) {
+            Set-BridgeVersionStatus '公開更新はありません。'
             [System.Windows.Forms.MessageBox]::Show('現在利用できる公開更新はありません。', 'Bridgeの更新', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null
             return
         }
+        Set-BridgeVersionStatus '更新情報を取得できませんでした。'
         [System.Windows.Forms.MessageBox]::Show(('更新情報を取得できませんでした。ネットワーク接続を確認してください。' + [Environment]::NewLine + [Environment]::NewLine + $_.Exception.Message), 'Bridgeの更新', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
         return
     }
@@ -1370,21 +1438,25 @@ function Check-BridgeUpdates {
     $tag = [string]$release.tag_name
     $versionText = $tag -replace '^[vV]', ''
     if ($versionText -notmatch '^\d+\.\d+\.\d+$') {
+        Set-BridgeVersionStatus '更新情報のバージョン表記を確認できません。'
         [System.Windows.Forms.MessageBox]::Show('最新リリースのバージョン表記を確認できません。', 'Bridgeの更新', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
         return
     }
     $latestVersion = [version]$versionText
     $currentVersion = [version]$script:AppVersion
     if ($latestVersion -le $currentVersion) {
+        Set-BridgeVersionStatus ('最新です（{0}）' -f $script:AppVersion)
         [System.Windows.Forms.MessageBox]::Show(('Bridgeは最新です。現在のバージョン: {0}' -f $script:AppVersion), 'Bridgeの更新', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null
         return
     }
 
+    Set-BridgeVersionStatus ('新しいバージョンがあります（{0}）' -f $versionText)
     $setupName = 'Bridge-Setup-{0}.exe' -f $versionText
     $hashName = $setupName + '.sha256'
     $setupAsset = @($release.assets | Where-Object { $_.name -ceq $setupName } | Select-Object -First 1)
     $hashAsset = @($release.assets | Where-Object { $_.name -ceq $hashName } | Select-Object -First 1)
     if ($setupAsset.Count -eq 0 -or $hashAsset.Count -eq 0) {
+        Set-BridgeVersionStatus '更新用ファイルを確認できません。'
         [System.Windows.Forms.MessageBox]::Show('最新リリースに更新用インストーラーまたは検証ファイルがありません。', 'Bridgeの更新', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
         return
     }
@@ -1396,6 +1468,7 @@ function Check-BridgeUpdates {
         if ([string]::IsNullOrWhiteSpace($installPath) -or -not (Test-Path -LiteralPath (Join-Path $installPath 'Bridge.cmd'))) { throw 'Windowsインストーラー版のインストール先が見つかりません。' }
     }
     catch {
+        Set-BridgeVersionStatus '自動更新にはインストーラー版が必要です。'
         [System.Windows.Forms.MessageBox]::Show('自動更新にはWindowsインストーラー版が必要です。インストール先を確認できませんでした。', 'Bridgeの更新', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null
         return
     }
@@ -1418,10 +1491,12 @@ function Check-BridgeUpdates {
 
         $quotedInstallPath = '"' + $installPath + '"'
         Start-Process -FilePath $setupPath -ArgumentList @('/update', $quotedInstallPath, '/waitpid', [string]$PID) -ErrorAction Stop | Out-Null
+        Set-BridgeVersionStatus ('更新を開始しました（{0}）' -f $versionText)
         Write-Log ('バージョン {0} の更新を開始しました。' -f $versionText)
         $script:Form.Close()
     }
     catch {
+        Set-BridgeVersionStatus '更新を開始できませんでした。'
         try { if (Test-Path -LiteralPath $tempDirectory) { Remove-Item -LiteralPath $tempDirectory -Recurse -Force -ErrorAction SilentlyContinue } } catch {}
         [System.Windows.Forms.MessageBox]::Show(('更新を開始できませんでした。' + [Environment]::NewLine + [Environment]::NewLine + $_.Exception.Message), 'Bridgeの更新', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
     }
@@ -1429,14 +1504,14 @@ function Check-BridgeUpdates {
 
 function Show-BridgeAboutDialog {
     $about = New-Object System.Windows.Forms.Form
-    $about.Text = 'Bridgeについて'
+    $about.Text = 'Bridge バージョン情報'
     $about.StartPosition = 'CenterParent'
     $about.FormBorderStyle = 'FixedDialog'
     $about.MaximizeBox = $false
     $about.MinimizeBox = $false
     $about.ShowInTaskbar = $false
     $about.AutoScaleMode = 'None'
-    $about.ClientSize = [System.Drawing.Size]::new([int][Math]::Round(480 * $script:UiScale), [int][Math]::Round(340 * $script:UiScale))
+    $about.ClientSize = [System.Drawing.Size]::new([int][Math]::Round(480 * $script:UiScale), [int][Math]::Round(380 * $script:UiScale))
     $about.Font = [System.Drawing.Font]::new('Meiryo UI', 9)
     $about.BackColor = $theme.White
     if ($script:Form.Icon) { $about.Icon = $script:Form.Icon }
@@ -1499,16 +1574,38 @@ function Show-BridgeAboutDialog {
     })
     $about.Controls.Add($contactLink)
 
+    $versionStatusCaption = New-Object System.Windows.Forms.Label
+    $versionStatusCaption.Text = '更新状況'
+    $versionStatusCaption.ForeColor = $theme.Muted
+    $versionStatusCaption.Location = New-Object System.Drawing.Point(24, 198)
+    $versionStatusCaption.Size = New-Object System.Drawing.Size(110, 22)
+    $about.Controls.Add($versionStatusCaption)
+
+    $versionStatus = New-Object System.Windows.Forms.Label
+    $versionStatus.Text = '未確認'
+    $versionStatus.ForeColor = $theme.Ink
+    $versionStatus.Location = New-Object System.Drawing.Point(136, 198)
+    $versionStatus.Size = New-Object System.Drawing.Size(320, 22)
+    $about.Controls.Add($versionStatus)
+    $script:VersionStatusLabel = $versionStatus
+
+    $updateButton = New-Object System.Windows.Forms.Button
+    $updateButton.Text = '更新を確認'
+    $updateButton.Location = New-Object System.Drawing.Point(24, 228)
+    $updateButton.Size = New-Object System.Drawing.Size(132, 34)
+    $updateButton.Add_Click({ Check-BridgeUpdates })
+    $about.Controls.Add($updateButton)
+
     $licenseNote = New-Object System.Windows.Forms.Label
     $licenseNote.Text = '同梱コンポーネントの著作権表示と利用条件は、ライセンス文書に記載されています。'
     $licenseNote.ForeColor = $theme.Muted
-    $licenseNote.Location = New-Object System.Drawing.Point(24, 203)
+    $licenseNote.Location = New-Object System.Drawing.Point(24, 275)
     $licenseNote.Size = New-Object System.Drawing.Size(432, 42)
     $about.Controls.Add($licenseNote)
 
     $licenseButton = New-Object System.Windows.Forms.Button
     $licenseButton.Text = 'ライセンスを開く'
-    $licenseButton.Location = New-Object System.Drawing.Point(24, 278)
+    $licenseButton.Location = New-Object System.Drawing.Point(24, 330)
     $licenseButton.Size = New-Object System.Drawing.Size(150, 34)
     $licenseButton.Add_Click({
         $licensePath = Join-Path $script:ToolDir 'LICENSE.txt'
@@ -1522,7 +1619,7 @@ function Show-BridgeAboutDialog {
 
     $closeButton = New-Object System.Windows.Forms.Button
     $closeButton.Text = '閉じる'
-    $closeButton.Location = New-Object System.Drawing.Point(354, 278)
+    $closeButton.Location = New-Object System.Drawing.Point(354, 330)
     $closeButton.Size = New-Object System.Drawing.Size(102, 34)
     $closeButton.DialogResult = [System.Windows.Forms.DialogResult]::OK
     $about.Controls.Add($closeButton)
@@ -1531,6 +1628,7 @@ function Show-BridgeAboutDialog {
     Scale-BridgeControlTree $about $script:UiScale
     try { [void]$about.ShowDialog($script:Form) }
     finally {
+        $script:VersionStatusLabel = $null
         if ($aboutLogo.Image) { $aboutLogo.Image.Dispose() }
         $about.Dispose()
     }
@@ -1575,7 +1673,7 @@ $subtitle.Size = New-Object System.Drawing.Size(370, 22)
 $header.Controls.Add($subtitle)
 
 $badge = New-Object System.Windows.Forms.Label
-$badge.Text = 'WINDOWS APP'
+$badge.Text = 'Android 操作'
 $badge.Font = [System.Drawing.Font]::new('Meiryo UI', 9, [System.Drawing.FontStyle]::Bold)
 $badge.ForeColor = [System.Drawing.Color]::FromArgb(31, 112, 103)
 $badge.BackColor = $theme.NavyLight
@@ -1598,18 +1696,18 @@ $connectionCard.BorderStyle = 'FixedSingle'
 $form.Controls.Add($connectionCard)
 
 $sectionTitle = New-Object System.Windows.Forms.Label
-$sectionTitle.Text = '接続先'
+$sectionTitle.Text = '1. 接続先を設定'
 $sectionTitle.Font = [System.Drawing.Font]::new('Meiryo UI', 11, [System.Drawing.FontStyle]::Bold)
 $sectionTitle.ForeColor = $theme.Ink
 $sectionTitle.Location = New-Object System.Drawing.Point(18, 12)
-$sectionTitle.Size = New-Object System.Drawing.Size(110, 24)
+$sectionTitle.Size = New-Object System.Drawing.Size(136, 24)
 $connectionCard.Controls.Add($sectionTitle)
 
 $connectionHint = New-Object System.Windows.Forms.Label
-$connectionHint.Text = 'mDNSを優先し、既存ADB接続からも自動検出'
+$connectionHint.Text = '自動検出、またはIPアドレスと接続用ポートを入力'
 $connectionHint.Font = [System.Drawing.Font]::new('Meiryo UI', 9)
 $connectionHint.ForeColor = $theme.Muted
-$connectionHint.Location = New-Object System.Drawing.Point(128, 15)
+$connectionHint.Location = New-Object System.Drawing.Point(164, 15)
 $connectionHint.Size = New-Object System.Drawing.Size(650, 20)
 $connectionCard.Controls.Add($connectionHint)
 
@@ -1624,7 +1722,7 @@ $connectionCard.Controls.Add($ipLabel)
 $ipBox = New-Object System.Windows.Forms.TextBox
 $ipBox.Text = ''
 $ipBox.Location = New-Object System.Drawing.Point(128, 52)
-$ipBox.Size = New-Object System.Drawing.Size(265, 30)
+$ipBox.Size = New-Object System.Drawing.Size(390, 34)
 $ipBox.Font = [System.Drawing.Font]::new('Meiryo UI', 10)
 $ipBox.ForeColor = $theme.Ink
 $ipBox.BackColor = $theme.White
@@ -1649,16 +1747,16 @@ function New-BridgeButton([string]$Text, [int]$X, [int]$Y, [int]$Width, [int]$He
     return $button
 }
 
-$ipDetectButton = New-BridgeButton '自動検出' 650 50 164 34 ([System.Drawing.Color]::FromArgb(231, 247, 244)) $theme.AccentDark
+$ipDetectButton = New-BridgeButton '接続先を自動検出' 542 50 272 36 ([System.Drawing.Color]::FromArgb(231, 247, 244)) $theme.AccentDark
 $connectionCard.Controls.Add($ipDetectButton)
 $script:IpButton = $ipDetectButton
 
 $ipHelp = New-Object System.Windows.Forms.Label
-$ipHelp.Text = '見つからない場合はIPと接続用ポートを入力'
+$ipHelp.Text = '見つからない場合は、Androidのワイヤレスデバッグ画面で確認して入力します。'
 $ipHelp.Font = [System.Drawing.Font]::new('Meiryo UI', 8)
 $ipHelp.ForeColor = $theme.Muted
-$ipHelp.Location = New-Object System.Drawing.Point(128, 84)
-$ipHelp.Size = New-Object System.Drawing.Size(660, 18)
+$ipHelp.Location = New-Object System.Drawing.Point(128, 87)
+$ipHelp.Size = New-Object System.Drawing.Size(680, 18)
 $connectionCard.Controls.Add($ipHelp)
 
 $portLabel = New-Object System.Windows.Forms.Label
@@ -1681,7 +1779,7 @@ $portBox.MaxLength = 5
 $connectionCard.Controls.Add($portBox)
 $script:PortBox = $portBox
 
-$portButton = New-BridgeButton 'ポート検出' 250 108 126 34 ([System.Drawing.Color]::FromArgb(239, 243, 249)) $theme.Ink
+$portButton = New-BridgeButton 'ポートを検出' 274 108 140 34 ([System.Drawing.Color]::FromArgb(239, 243, 249)) $theme.Ink
 $connectionCard.Controls.Add($portButton)
 $script:PortButton = $portButton
 
@@ -1689,8 +1787,8 @@ $portHint = New-Object System.Windows.Forms.Label
 $portHint.Text = 'ワイヤレスデバッグの「接続用」ポート（ペア設定用とは別）'
 $portHint.Font = [System.Drawing.Font]::new('Meiryo UI', 8)
 $portHint.ForeColor = $theme.Muted
-$portHint.Location = New-Object System.Drawing.Point(392, 115)
-$portHint.Size = New-Object System.Drawing.Size(420, 22)
+$portHint.Location = New-Object System.Drawing.Point(430, 115)
+$portHint.Size = New-Object System.Drawing.Size(384, 22)
 $connectionCard.Controls.Add($portHint)
 
 $autoReconnect = New-Object System.Windows.Forms.CheckBox
@@ -1745,27 +1843,51 @@ $recentDeviceLabel.Size = New-Object System.Drawing.Size(800, 18)
 $connectionCard.Controls.Add($recentDeviceLabel)
 $script:RecentDeviceLabel = $recentDeviceLabel
 
-$connectButton = New-BridgeButton '接続して画面を表示' 20 370 254 44 $theme.Accent $theme.White $true
+$operationLabel = New-Object System.Windows.Forms.Label
+$operationLabel.Text = '2. 操作'
+$operationLabel.Font = [System.Drawing.Font]::new('Meiryo UI', 10, [System.Drawing.FontStyle]::Bold)
+$operationLabel.ForeColor = $theme.Ink
+$operationLabel.Location = New-Object System.Drawing.Point(20, 364)
+$operationLabel.Size = New-Object System.Drawing.Size(90, 22)
+$form.Controls.Add($operationLabel)
+
+$connectButton = New-BridgeButton '接続して画面を表示' 20 392 254 44 $theme.Accent $theme.White $true
 $form.Controls.Add($connectButton)
 $script:ConnectButton = $connectButton
 
-$diagnosticButton = New-BridgeButton '接続診断' 286 370 160 44 ([System.Drawing.Color]::FromArgb(231, 247, 244)) $theme.AccentDark
+$diagnosticButton = New-BridgeButton '接続診断' 286 392 160 44 ([System.Drawing.Color]::FromArgb(231, 247, 244)) $theme.AccentDark
 $form.Controls.Add($diagnosticButton)
 $script:DiagnosticButton = $diagnosticButton
 
-$pairingButton = New-BridgeButton '無線ペア設定案内' 458 370 180 44 ([System.Drawing.Color]::FromArgb(231, 236, 244)) $theme.Ink
+$pairingButton = New-BridgeButton '無線ペア設定案内' 458 392 180 44 ([System.Drawing.Color]::FromArgb(231, 236, 244)) $theme.Ink
 $form.Controls.Add($pairingButton)
 $script:PairingButton = $pairingButton
 
-$transferButton = New-BridgeButton 'ファイルをAndroidへ' 220 418 160 44 ([System.Drawing.Color]::FromArgb(231, 236, 244)) $theme.Ink
+$disconnectButton = New-BridgeButton '切断' 650 392 164 44 ([System.Drawing.Color]::FromArgb(231, 236, 244)) $theme.Ink
+$form.Controls.Add($disconnectButton)
+
+$transferButton = New-BridgeButton 'ファイルをAndroidへ' 20 442 190 42 ([System.Drawing.Color]::FromArgb(231, 236, 244)) $theme.Ink
 $form.Controls.Add($transferButton)
 $script:TransferButton = $transferButton
 
-$disconnectButton = New-BridgeButton '切断' 390 418 124 44 ([System.Drawing.Color]::FromArgb(231, 236, 244)) $theme.Ink
-$form.Controls.Add($disconnectButton)
-
-$adminButton = New-BridgeButton '管理者として起動' 526 418 178 44 ([System.Drawing.Color]::FromArgb(231, 236, 244)) $theme.Ink
+$adminButton = New-BridgeButton '管理者として起動' 224 442 178 42 ([System.Drawing.Color]::FromArgb(231, 236, 244)) $theme.Ink
 $form.Controls.Add($adminButton)
+
+$transferHint = New-Object System.Windows.Forms.Label
+$transferHint.Text = '接続後にファイルを選び、Android側の保存先を指定できます。'
+$transferHint.Font = [System.Drawing.Font]::new('Meiryo UI', 8)
+$transferHint.ForeColor = $theme.Muted
+$transferHint.Location = New-Object System.Drawing.Point(420, 453)
+$transferHint.Size = New-Object System.Drawing.Size(394, 20)
+$form.Controls.Add($transferHint)
+
+$statusTitle = New-Object System.Windows.Forms.Label
+$statusTitle.Text = '3. 接続状態'
+$statusTitle.Font = [System.Drawing.Font]::new('Meiryo UI', 10, [System.Drawing.FontStyle]::Bold)
+$statusTitle.ForeColor = $theme.Ink
+$statusTitle.Location = New-Object System.Drawing.Point(20, 470)
+$statusTitle.Size = New-Object System.Drawing.Size(120, 20)
+$form.Controls.Add($statusTitle)
 
 $statusLabel = New-Object System.Windows.Forms.Label
 $statusLabel.Text = '待機中。接続先を確認しています。'
@@ -1774,14 +1896,14 @@ $statusLabel.ForeColor = [System.Drawing.Color]::FromArgb(59, 82, 110)
 $statusLabel.BackColor = [System.Drawing.Color]::FromArgb(232, 238, 247)
 $statusLabel.TextAlign = 'MiddleLeft'
 $statusLabel.Padding = New-Object System.Windows.Forms.Padding(14, 0, 8, 0)
-$statusLabel.Location = New-Object System.Drawing.Point(20, 470)
-$statusLabel.Size = New-Object System.Drawing.Size(840, 36)
+$statusLabel.Location = New-Object System.Drawing.Point(20, 492)
+$statusLabel.Size = New-Object System.Drawing.Size(840, 34)
 $form.Controls.Add($statusLabel)
 $script:StatusLabel = $statusLabel
 
 $transferProgress = New-Object System.Windows.Forms.ProgressBar
-$transferProgress.Location = New-Object System.Drawing.Point(20, 510)
-$transferProgress.Size = New-Object System.Drawing.Size(840, 14)
+$transferProgress.Location = New-Object System.Drawing.Point(20, 530)
+$transferProgress.Size = New-Object System.Drawing.Size(840, 12)
 $transferProgress.Minimum = 0
 $transferProgress.Maximum = 100
 $transferProgress.Style = [System.Windows.Forms.ProgressBarStyle]::Continuous
@@ -1791,15 +1913,15 @@ $form.Controls.Add($transferProgress)
 $script:TransferProgress = $transferProgress
 
 $indicatorItems = @(
-    [pscustomobject]@{ Title = 'TCP'; Key = 'TcpStatusLabel' }
-    [pscustomobject]@{ Title = 'ADB'; Key = 'AdbStatusLabel' }
-    [pscustomobject]@{ Title = '画面表示'; Key = 'ScrcpyStatusLabel' }
+    [pscustomobject]@{ Title = 'ネットワーク接続'; Key = 'TcpStatusLabel' }
+    [pscustomobject]@{ Title = 'Androidの認証'; Key = 'AdbStatusLabel' }
+    [pscustomobject]@{ Title = 'Android画面'; Key = 'ScrcpyStatusLabel' }
 )
 $indicatorX = 20
 foreach ($item in $indicatorItems) {
     $card = New-Object System.Windows.Forms.Panel
-    $card.Location = New-Object System.Drawing.Point($indicatorX, 530)
-    $card.Size = New-Object System.Drawing.Size(270, 64)
+    $card.Location = New-Object System.Drawing.Point($indicatorX, 550)
+    $card.Size = New-Object System.Drawing.Size(270, 62)
     $card.BackColor = $theme.White
     $card.BorderStyle = 'FixedSingle'
     $form.Controls.Add($card)
@@ -1823,10 +1945,10 @@ foreach ($item in $indicatorItems) {
 }
 
 $logLabel = New-Object System.Windows.Forms.Label
-$logLabel.Text = '接続ログ'
+$logLabel.Text = '4. 接続ログ'
 $logLabel.Font = [System.Drawing.Font]::new('Meiryo UI', 9, [System.Drawing.FontStyle]::Bold)
 $logLabel.ForeColor = $theme.Ink
-$logLabel.Location = New-Object System.Drawing.Point(20, 606)
+$logLabel.Location = New-Object System.Drawing.Point(20, 620)
 $logLabel.Size = New-Object System.Drawing.Size(100, 20)
 $form.Controls.Add($logLabel)
 
@@ -1834,7 +1956,7 @@ $logHint = New-Object System.Windows.Forms.Label
 $logHint.Text = '日時付きで自動保存'
 $logHint.Font = [System.Drawing.Font]::new('Meiryo UI', 8)
 $logHint.ForeColor = $theme.Muted
-$logHint.Location = New-Object System.Drawing.Point(114, 608)
+$logHint.Location = New-Object System.Drawing.Point(130, 622)
 $logHint.Size = New-Object System.Drawing.Size(240, 18)
 $form.Controls.Add($logHint)
 
@@ -1847,13 +1969,13 @@ $logBox.Font = [System.Drawing.Font]::new('Consolas', 9)
 $logBox.BackColor = $theme.LogBg
 $logBox.ForeColor = $theme.LogFg
 $logBox.BorderStyle = 'None'
-$logBox.Location = New-Object System.Drawing.Point(20, 630)
-$logBox.Size = New-Object System.Drawing.Size(840, 106)
+$logBox.Location = New-Object System.Drawing.Point(20, 644)
+$logBox.Size = New-Object System.Drawing.Size(840, 90)
 $form.Controls.Add($logBox)
 $script:LogBox = $logBox
 
 $footer = New-Object System.Windows.Forms.Label
-$footer.Text = if ($script:OfflinePreview) { 'オフラインプレビュー：実機・ネットワーク接続なし' } else { 'ログ保存先: ' + $script:LogFile }
+$footer.Text = if ($script:OfflinePreview) { 'オフラインプレビュー：実機・ネットワーク接続なし' } else { 'ログ保存先は「設定」で変更できます' }
 $footer.Font = [System.Drawing.Font]::new('Meiryo UI', 8)
 $footer.ForeColor = $theme.Muted
 $footer.Location = New-Object System.Drawing.Point(20, 747)
@@ -1862,21 +1984,23 @@ $form.Controls.Add($footer)
 
 $script:Timer = New-Object System.Windows.Forms.Timer
 $script:Timer.Interval = 3000
-$script:Timer.Add_Tick({ Update-Monitor })
+$script:Timer.Add_Tick({ Invoke-BridgeAction '接続状態の監視' { Update-Monitor } })
 
-$connectButton.Add_Click({ Connect-AndLaunch $false })
-$ipDetectButton.Add_Click({ [void](Discover-AndroidEndpoint) })
-$portButton.Add_Click({ Discover-Port })
-$diagnosticButton.Add_Click({ Invoke-ConnectionDiagnostics })
-$pairingButton.Add_Click({ Show-WirelessPairingGuide })
-$transferButton.Add_Click({ Send-SelectedFile })
-$disconnectButton.Add_Click({ Disconnect-Endpoint })
+$connectButton.Add_Click({ Invoke-BridgeAction 'Androidへの接続' { Connect-AndLaunch $false } })
+$ipDetectButton.Add_Click({ Invoke-BridgeAction '接続先の検出' { [void](Discover-AndroidEndpoint) } })
+$portButton.Add_Click({ Invoke-BridgeAction '接続ポートの検出' { Discover-Port } })
+$diagnosticButton.Add_Click({ Invoke-BridgeAction '接続診断' { Invoke-ConnectionDiagnostics } })
+$pairingButton.Add_Click({ Invoke-BridgeAction '無線ペア設定案内' { Show-WirelessPairingGuide } })
+$transferButton.Add_Click({ Invoke-BridgeAction 'ファイル転送' { Send-SelectedFile } })
+$disconnectButton.Add_Click({ Invoke-BridgeAction '切断処理' { Disconnect-Endpoint } })
 $clipboardSync.Add_CheckedChanged({
-    if ($script:LoadingSettings -or $script:OfflinePreview) { return }
-    [void](Save-BridgeSettings)
-    if (-not $script:ClipboardSync.Checked) { Hide-ClipboardHint }
-    $mode = if ($script:ClipboardSync.Checked) { '有効' } else { '無効' }
-    Write-Log ('クリップボード同期設定を保存: ' + $mode)
+    Invoke-BridgeAction 'クリップボード設定の保存' {
+        if ($script:LoadingSettings -or $script:OfflinePreview) { return }
+        [void](Save-BridgeSettings)
+        if (-not $script:ClipboardSync.Checked) { Hide-ClipboardHint }
+        $mode = if ($script:ClipboardSync.Checked) { '有効' } else { '無効' }
+        Write-Log ('クリップボード同期設定を保存: ' + $mode)
+    }
 })
 $adminButton.Add_Click({
     if ($script:Busy) { return }
@@ -1891,6 +2015,7 @@ $adminButton.Add_Click({
     }
 })
 $form.Add_Shown({
+    Invoke-BridgeAction '起動時の初期化' {
     if ($script:OfflinePreview) {
         $script:IpBox.Clear()
         $script:PortBox.Clear()
@@ -1942,6 +2067,7 @@ $form.Add_Shown({
     }
     Update-ConnectionIndicators
     $script:Timer.Start()
+    }
 })
 $form.Add_FormClosing({
     $script:Timer.Stop()
@@ -1956,16 +2082,14 @@ $menu.Location = New-Object System.Drawing.Point(0, 0)
 $menu.Size = New-Object System.Drawing.Size(880, 24)
 $menu.BackColor = $theme.White
 $menu.ForeColor = $theme.Ink
-$helpMenu = New-Object System.Windows.Forms.ToolStripMenuItem('ヘルプ')
-$updateMenu = New-Object System.Windows.Forms.ToolStripMenuItem('更新を確認...')
-$updateMenu.Add_Click({ Check-BridgeUpdates })
-[void]$helpMenu.DropDownItems.Add($updateMenu)
-$separatorMenu = New-Object System.Windows.Forms.ToolStripSeparator
-[void]$helpMenu.DropDownItems.Add($separatorMenu)
-$aboutMenu = New-Object System.Windows.Forms.ToolStripMenuItem('について')
-$aboutMenu.Add_Click({ Show-BridgeAboutDialog })
-[void]$helpMenu.DropDownItems.Add($aboutMenu)
-[void]$menu.Items.Add($helpMenu)
+$settingsMenu = New-Object System.Windows.Forms.ToolStripMenuItem('設定')
+$logDirectoryMenu = New-Object System.Windows.Forms.ToolStripMenuItem('ログ保存先を変更...')
+$logDirectoryMenu.Add_Click({ Invoke-BridgeAction 'ログ保存先の変更' { Change-BridgeLogDirectory } })
+[void]$settingsMenu.DropDownItems.Add($logDirectoryMenu)
+[void]$menu.Items.Add($settingsMenu)
+$versionInfoMenu = New-Object System.Windows.Forms.ToolStripMenuItem('バージョン情報')
+$versionInfoMenu.Add_Click({ Invoke-BridgeAction 'バージョン情報' { Show-BridgeAboutDialog } })
+[void]$menu.Items.Add($versionInfoMenu)
 $form.Controls.Add($menu)
 $form.MainMenuStrip = $menu
 foreach ($control in @($form.Controls)) {
@@ -1982,5 +2106,164 @@ if ($script:IsAdministrator) {
     $adminButton.Text = '管理者権限で実行中'
     $adminButton.Enabled = $false
 }
+
+function ConvertTo-BridgeDiagnosticText([string]$Text) {
+    if ($null -eq $Text) { return '詳細情報はありません。' }
+    $safe = $Text -replace '[\r\n\t]+', ' '
+    $safe = $safe -replace '\s{2,}', ' '
+    $safe = [regex]::Replace($safe, '(?i)https?://[^\s/:@]+:[^\s/@]+@', '[認証情報付きURL]')
+    $safe = [regex]::Replace($safe, '(?i)\b[A-Z]:[\\/].*$', '[ローカルパスと後続の詳細を省略]')
+    $safe = [regex]::Replace($safe, '(?i)\\\\[^\\\s]+\\.*$', '[ネットワークパスと後続の詳細を省略]')
+    $safe = [regex]::Replace($safe, '(?i)(?:/sdcard|/storage/emulated/0)/.*$', '[端末パスと後続の詳細を省略]')
+    $safe = [regex]::Replace($safe, '(?i)\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b', '[メールアドレス]')
+    $safe = [regex]::Replace($safe, '(?i)(?<![0-9a-f:])(?:[0-9a-f]{0,4}:){2,7}(?:[0-9a-f]{0,4}|(?:\d{1,3}\.){3}\d{1,3})(?:%[a-z0-9_.-]+)?(?![0-9a-f:])', '[IPアドレス]')
+    $safe = [regex]::Replace($safe, '(?i)\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b', '[IPアドレス]')
+    $safe = [regex]::Replace($safe, '(?i)\b(?:Basic|Bearer)\s+[A-Za-z0-9._~+/=-]+', '[認証情報]')
+    $safe = [regex]::Replace($safe, '(?i)(?<key>["'']?(?:password|passwd|token|secret|api[_-]?key|authorization|credential)["'']?\s*[:=]\s*)("[^"]*"|''[^'']*''|[^\s,;]+)', '${key}[伏字]')
+    $safe = [regex]::Replace($safe, '(?i)"[^"]+\.[A-Z][A-Z0-9]{0,7}"', '"[ファイル名]"')
+    $safe = [regex]::Replace($safe, "(?i)'[^']+\.[A-Z][A-Z0-9]{0,7}'", "'[ファイル名]'")
+    $safe = [regex]::Replace($safe, '(?i)\b[^\\/:*?"<>|\s,;()]+\.[A-Z][A-Z0-9]{0,7}\b', '[ファイル名]')
+    if ([string]::IsNullOrWhiteSpace($safe)) { return '詳細情報はありません。' }
+    if ($safe.Length -gt 2000) { $safe = $safe.Substring(0, 2000) + '…' }
+    return $safe.Trim()
+}
+
+function Show-BridgeFatalError([object]$ErrorObject) {
+    if ($script:OfflinePreview -or $script:FatalDialogActive) { return }
+    $script:FatalDialogActive = $true
+    $rawError = ''
+    if ($ErrorObject -is [System.Management.Automation.ErrorRecord]) { $rawError = [string]$ErrorObject.Exception.Message }
+    elseif ($ErrorObject -is [System.Exception]) { $rawError = [string]$ErrorObject.Message }
+    else { $rawError = [string]$ErrorObject }
+    $safeError = ConvertTo-BridgeDiagnosticText $rawError
+
+    $windowsVersion = 'Windows ' + [Environment]::OSVersion.Version.ToString()
+    try {
+        $windowsInfo = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction Stop
+        $edition = [string]$windowsInfo.ProductName
+        $displayVersion = [string]$windowsInfo.DisplayVersion
+        $build = [string]$windowsInfo.CurrentBuildNumber
+        if ($edition) { $windowsVersion = $edition }
+        if ($displayVersion) { $windowsVersion += ' ' + $displayVersion }
+        if ($build) { $windowsVersion += ' (build ' + $build + ')' }
+    }
+    catch {}
+    $windowsVersion = ConvertTo-BridgeDiagnosticText $windowsVersion
+
+    $payload = [ordered]@{
+        bridge_version = [string]$script:AppVersion
+        windows_version = [string]$windowsVersion
+        failed_stage = (ConvertTo-BridgeDiagnosticText ([string]$script:CurrentStage))
+        error_content = $safeError
+    }
+    $preview = @(
+        ('Bridgeバージョン: ' + $payload.bridge_version)
+        ('Windowsバージョン: ' + $payload.windows_version)
+        ('失敗した段階: ' + $payload.failed_stage)
+        ('エラー内容: ' + $payload.error_content)
+    ) -join [Environment]::NewLine
+
+    $reportDialog = New-Object System.Windows.Forms.Form
+    $reportDialog.Text = 'エラー診断レポート'
+    $reportDialog.StartPosition = 'CenterParent'
+    $reportDialog.FormBorderStyle = 'FixedDialog'
+    $reportDialog.MaximizeBox = $false
+    $reportDialog.MinimizeBox = $false
+    $reportDialog.ShowInTaskbar = $false
+    $reportDialog.ClientSize = New-Object System.Drawing.Size(650, 430)
+    $reportDialog.Font = [System.Drawing.Font]::new('Meiryo UI', 9)
+    $reportDialog.BackColor = [System.Drawing.Color]::White
+
+    $reportIntro = New-Object System.Windows.Forms.Label
+    $reportIntro.Text = 'Bridgeは予期しないエラーで終了します。送信する場合は、以下の内容を確認してください。'
+    $reportIntro.Location = New-Object System.Drawing.Point(18, 16)
+    $reportIntro.Size = New-Object System.Drawing.Size(614, 40)
+    $reportDialog.Controls.Add($reportIntro)
+
+    $reportText = New-Object System.Windows.Forms.TextBox
+    $reportText.Multiline = $true
+    $reportText.ReadOnly = $true
+    $reportText.ScrollBars = 'Vertical'
+    $reportText.WordWrap = $true
+    $reportText.Text = $preview
+    $reportText.Location = New-Object System.Drawing.Point(18, 64)
+    $reportText.Size = New-Object System.Drawing.Size(614, 286)
+    $reportText.Font = [System.Drawing.Font]::new('Meiryo UI', 9)
+    $reportDialog.Controls.Add($reportText)
+
+    $sendReportButton = New-Object System.Windows.Forms.Button
+    $sendReportButton.Text = '診断レポートを送信'
+    $sendReportButton.Location = New-Object System.Drawing.Point(300, 374)
+    $sendReportButton.Size = New-Object System.Drawing.Size(190, 36)
+    $sendReportButton.BackColor = [System.Drawing.Color]::FromArgb(188, 236, 228)
+    $sendReportButton.FlatStyle = 'Flat'
+    $sendReportButton.FlatAppearance.BorderSize = 0
+    $sendReportButton.Add_Click({ $reportDialog.Tag = 'send'; $reportDialog.Close() })
+    $reportDialog.Controls.Add($sendReportButton)
+
+    $skipReportButton = New-Object System.Windows.Forms.Button
+    $skipReportButton.Text = '送信せず終了'
+    $skipReportButton.Location = New-Object System.Drawing.Point(500, 374)
+    $skipReportButton.Size = New-Object System.Drawing.Size(132, 36)
+    $skipReportButton.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+    $reportDialog.Controls.Add($skipReportButton)
+    $reportDialog.CancelButton = $skipReportButton
+
+    try {
+        if ($script:Form -and -not $script:Form.IsDisposed) { [void]$reportDialog.ShowDialog($script:Form) }
+        else { [void]$reportDialog.ShowDialog() }
+        if ($reportDialog.Tag -eq 'send') {
+            try {
+                [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+                $jsonBody = ConvertTo-Json -InputObject $payload -Depth 3 -Compress
+                $bodyBytes = [Text.Encoding]::UTF8.GetBytes($jsonBody)
+                Invoke-RestMethod -Uri $script:DiagnosticEndpoint -Method Post -ContentType 'application/json; charset=utf-8' -Body $bodyBytes -TimeoutSec 15 -ErrorAction Stop | Out-Null
+                [System.Windows.Forms.MessageBox]::Show('診断レポートを送信しました。Bridgeを終了します。', 'Bridge', 'OK', 'Information') | Out-Null
+            }
+            catch {
+                [System.Windows.Forms.MessageBox]::Show('診断レポートを送信できませんでした。レポートを保存せずにBridgeを終了します。', 'Bridge', 'OK', 'Warning') | Out-Null
+            }
+        }
+    }
+    catch {}
+    finally {
+        $reportDialog.Dispose()
+        try { if ($script:Form -and -not $script:Form.IsDisposed) { $script:Form.Close() } } catch {}
+        try { [System.Windows.Forms.Application]::Exit() } catch {}
+    }
+}
+
+function Invoke-BridgeFatalError([object]$ErrorObject) {
+    if ($script:OfflinePreview -or $script:FatalDialogActive) { return }
+    $mainForm = $script:Form
+    if ($mainForm -and -not $mainForm.IsDisposed -and $mainForm.InvokeRequired) {
+        try {
+            $script:PendingFatalError = $ErrorObject
+            $callback = [System.Action]{ Show-BridgeFatalError -ErrorObject $script:PendingFatalError }
+            [void]$mainForm.Invoke($callback)
+            return
+        }
+        catch {}
+    }
+    Show-BridgeFatalError -ErrorObject $ErrorObject
+}
+
+function Invoke-BridgeAction([string]$Stage, [scriptblock]$Action) {
+    if ($script:OfflinePreview) { & $Action; return }
+    $script:CurrentStage = $Stage
+    try { & $Action }
+    catch { Invoke-BridgeFatalError -ErrorObject $_ }
+}
+
+$script:BridgeThreadExceptionHandler = [System.Threading.ThreadExceptionEventHandler]{
+    param($sender, $eventArgs)
+    Invoke-BridgeFatalError -ErrorObject $eventArgs.Exception
+}
+[System.Windows.Forms.Application]::add_ThreadException($script:BridgeThreadExceptionHandler)
+$script:BridgeUnhandledExceptionHandler = [System.UnhandledExceptionEventHandler]{
+    param($sender, $eventArgs)
+    Invoke-BridgeFatalError -ErrorObject $eventArgs.ExceptionObject
+}
+[AppDomain]::CurrentDomain.add_UnhandledException($script:BridgeUnhandledExceptionHandler)
 
 [void][System.Windows.Forms.Application]::Run($form)

@@ -4,11 +4,11 @@ $ErrorActionPreference = 'Stop'
 $installerSource = $PSScriptRoot
 $projectRoot = Split-Path -Parent $installerSource
 $userRoot = Split-Path -Parent $projectRoot
-$portableZip = Join-Path $userRoot 'Bridge-Portable.zip'
+$portableZip = Join-Path $userRoot 'Bridge-Portable-0.1.0.zip'
 if ([string]::IsNullOrWhiteSpace($InstallerOutputDirectory)) { $InstallerOutputDirectory = $userRoot }
 $InstallerOutputDirectory = [IO.Path]::GetFullPath($InstallerOutputDirectory)
 if (-not (Test-Path -LiteralPath $InstallerOutputDirectory)) { New-Item -ItemType Directory -Path $InstallerOutputDirectory -Force | Out-Null }
-$version = '1.0.0'
+$version = '0.1.0'
 $installerPath = Join-Path $InstallerOutputDirectory ('Bridge-Setup-{0}.exe' -f $version)
 $compiler = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 if (-not (Test-Path -LiteralPath $compiler)) { $compiler = 'C:\Windows\Microsoft.NET\Framework\v4.0.30319\csc.exe' }
@@ -50,7 +50,7 @@ if ($installerCode -notmatch ('AssemblyInformationalVersion\("' + [regex]::Escap
 
 $workRoot = Join-Path $env:TEMP ('BridgeInstaller-' + [guid]::NewGuid().ToString('N'))
 $stageRoot = Join-Path $workRoot 'payload'
-$tempZip = Join-Path $workRoot 'Bridge-Portable.zip'
+$tempZip = Join-Path $workRoot 'Bridge-Portable-0.1.0.zip'
 New-Item -ItemType Directory -Path $stageRoot -Force | Out-Null
 New-Item -ItemType Directory -Path $workRoot -Force | Out-Null
 

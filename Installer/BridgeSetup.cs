@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
@@ -14,17 +14,16 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("Bridge Setup")]
 [assembly: AssemblyProduct("Bridge")]
 [assembly: AssemblyDescription("Bridge Windows Installer")]
-[assembly: AssemblyVersion("1.0.0.0")]
-[assembly: AssemblyFileVersion("1.0.0.0")]
-[assembly: AssemblyInformationalVersion("1.0.0")]
+[assembly: AssemblyVersion("0.1.0.0")]
+[assembly: AssemblyFileVersion("0.1.0.0")]
+[assembly: AssemblyInformationalVersion("0.1.0")]
 
 namespace BridgeSetup
 {
     internal static class Program
     {
         internal const string AppName = "Bridge";
-        internal const string AppVersion = "1.0.0";
-        internal const string SupportEmail = "raku0828@gmail.com";
+        internal const string AppVersion = "0.1.0";
         internal const string UninstallSubKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\Bridge";
         internal static readonly Color Navy = Color.FromArgb(226, 241, 252);
         internal static readonly Color Accent = Color.FromArgb(188, 236, 228);
@@ -137,8 +136,6 @@ namespace BridgeSetup
                 key.SetValue("InstallLocation", destination);
                 key.SetValue("DisplayIcon", Path.Combine(destination, "Bridge.ico") + ",0");
                 key.SetValue("UninstallString", "\"" + Path.Combine(destination, "BridgeSetup.exe") + "\" /uninstall");
-                key.SetValue("SupportContact", SupportEmail);
-                key.SetValue("URLInfoAbout", "mailto:" + SupportEmail);
                 key.SetValue("NoModify", 1, RegistryValueKind.DWord);
                 key.SetValue("NoRepair", 1, RegistryValueKind.DWord);
                 key.SetValue("InstallDate", DateTime.Now.ToString("yyyyMMdd"));
@@ -368,16 +365,9 @@ namespace BridgeSetup
             launchCheck.Size = new Size(400, 24);
             Controls.Add(launchCheck);
 
-            LinkLabel support = new LinkLabel();
-            support.Text = "お問い合わせ: " + Program.SupportEmail;
-            support.Location = new Point(30, 342);
-            support.Size = new Size(400, 23);
-            support.LinkClicked += delegate { try { Process.Start("mailto:" + Program.SupportEmail); } catch { } };
-            Controls.Add(support);
-
             Label dataNote = new Label();
-            dataNote.Text = "設定・ログはユーザー用データとして保存され、アプリの削除後も保持されます。\r\nライセンス文書はインストール後、アプリの「ヘルプ」→「について」から確認できます。";
-            dataNote.Location = new Point(30, 376);
+            dataNote.Text = "設定・ログはユーザー用データとして保存され、アプリの削除後も保持されます。\r\nライセンス文書はインストール後、アプリの「バージョン情報」から確認できます。";
+            dataNote.Location = new Point(30, 346);
             dataNote.Size = new Size(580, 48);
             dataNote.ForeColor = Color.FromArgb(92, 108, 128);
             Controls.Add(dataNote);
@@ -477,12 +467,22 @@ namespace BridgeSetup
             statusLabel.Text = "インストールが完了しました。";
             statusLabel.ForeColor = Color.FromArgb(14, 119, 103);
             installButton.Text = "完了";
-            installButton.Enabled = false;
+            installButton.Click -= InstallClicked;
+            installButton.Click += FinishClicked;
+            installButton.Enabled = true;
+            installButton.Location = cancelButton.Location;
+            cancelButton.Visible = false;
+            CancelButton = installButton;
             if (launchCheck.Checked)
             {
                 try { Program.StartBridge(Convert.ToString(e.Result)); }
                 catch (Exception ex) { MessageBox.Show(this, "Bridgeを起動できませんでした。\r\n\r\n" + ex.Message, "Bridge", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
             }
+        }
+
+        private void FinishClicked(object sender, EventArgs e)
+        {
+            Close();
         }
 
         private void InstallerFormClosing(object sender, FormClosingEventArgs e)
