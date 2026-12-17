@@ -81,8 +81,22 @@ namespace BridgeApp
 
     internal sealed class MainForm : Form
     {
-        private const string UpdateApi = "https://api.github.com/repos/raku0828/bridge-downloads/releases/latest";
-        private const string DiagnosticEndpoint = "https://bridge-diagnostic-intake.raku0828.workers.dev/api/report";
+        private static string UpdateApi { get { return DecodeEmbeddedText(new byte[] { 207,184,133,102,72,90,170,133,174,132,112,16,4,225,217,186,130,126,111,5,228,221,250,136,122,52,6,253,156,170,156,73,50,92,169,132,227,47,71,56,6,240,222,187,46,76,34,5,249,208,142,103,79,35,90,232,218,136,108,79,32,29,238,237,139,109,69,51,8,212 }, 167); } }
+        private static string UpdateDownloadHost { get { return DecodeEmbeddedText(new byte[] { 22,255,207,136,112,72,97,23,246,211 }, 113); } }
+        private static string DiagnosticEndpoint { get { return DecodeEmbeddedText(new byte[] { 171,156,121,66,36,70,142,233,137,98,92,62,24,193,228,138,122,89,58,236,200,191,133,127,88,77,236,196,187,149,114,91,77,250,204,185,130,44,121,84,179,158,162,149,109,47,12,252,192,246,153,71,49,67,240,198,178,47,87,47,31,251,203,170 }, 195); } }
+        private static string ContactAddress { get { return DecodeEmbeddedText(new byte[] { 75,63,232,221,253,202,37,4,33,225,198,177,156,118,17,7,230,195 }, 57); } }
+
+        private static string DecodeEmbeddedText(byte[] encoded, int seed)
+        {
+            byte[] decoded = new byte[encoded.Length];
+            for (int i = 0; i < encoded.Length; i++)
+            {
+                int key = (seed + ((i * 37) & 0xFF)) & 0xFF;
+                decoded[i] = (byte)(encoded[i] ^ key);
+            }
+            return Encoding.UTF8.GetString(decoded);
+        }
+
         private static readonly Color Ink = Color.FromArgb(32, 54, 78);
         private static readonly Color Muted = Color.FromArgb(91, 115, 140);
         private static readonly Color Navy = Color.FromArgb(226, 241, 252);
@@ -788,7 +802,10 @@ namespace BridgeApp
                 banner.Controls.Add(new Label { Text = "バージョン " + Program.Version, Location = new Point(27, 53), Size = new Size(300, 22), ForeColor = Muted });
                 f.Controls.Add(new Label { Text = "Androidの画面表示・操作を行うWindowsアプリです。\r\n同一LANではmDNSで接続先のIPv4とポートを検出します。", Location = new Point(24, 103), Size = new Size(450, 42), ForeColor = Ink });
                 f.Controls.Add(new Label { Text = "お問い合わせ", Location = new Point(24, 160), Size = new Size(110, 22), ForeColor = Muted });
-                LinkLabel contact = new LinkLabel { Text = "raku0828@gmail.com", Location = new Point(140, 160), Size = new Size(290, 22) }; contact.LinkClicked += delegate { try { Process.Start("mailto:raku0828@gmail.com"); } catch { MessageBox.Show("メールアプリを起動できませんでした。", "Bridge"); } }; f.Controls.Add(contact);
+                string contactAddress = ContactAddress;
+                LinkLabel contact = new LinkLabel { Text = contactAddress, Location = new Point(140, 160), Size = new Size(290, 22) };
+                contact.LinkClicked += delegate { try { Process.Start("mailto:" + contactAddress); } catch { MessageBox.Show("メールアプリを起動できませんでした。", "Bridge"); } };
+                f.Controls.Add(contact);
                 f.Controls.Add(new Label { Text = "更新状況", Location = new Point(24, 195), Size = new Size(110, 22), ForeColor = Muted });
                 versionStatus = new Label { Text = "未確認", Location = new Point(140, 195), Size = new Size(330, 22), ForeColor = Ink }; f.Controls.Add(versionStatus);
                 Button update = NewButton("更新を確認", 24, 226, 132, 34, Color.FromArgb(231, 247, 244), Color.FromArgb(18, 143, 128)); update.Click += delegate { RunAsync("更新確認", delegate { CheckUpdates(f); }); }; f.Controls.Add(update);
@@ -838,7 +855,11 @@ namespace BridgeApp
 
         private static string SafeGithubUrl(string value)
         {
-            Uri u; if (!Uri.TryCreate(value, UriKind.Absolute, out u) || u.Scheme != Uri.UriSchemeHttps || !String.Equals(u.Host, "github.com", StringComparison.OrdinalIgnoreCase)) return null; return u.AbsoluteUri;
+            Uri u, source;
+            if (!Uri.TryCreate(value, UriKind.Absolute, out u) || u.Scheme != Uri.UriSchemeHttps ||
+                !Uri.TryCreate(UpdateApi, UriKind.Absolute, out source) ||
+                !String.Equals(u.Host, UpdateDownloadHost, StringComparison.OrdinalIgnoreCase)) return null;
+            return u.AbsoluteUri;
         }
 
         private DialogResult ShowMessage(Form owner, string text, string caption, MessageBoxButtons buttons, MessageBoxIcon icon)
